@@ -1,0 +1,80 @@
+{
+  "status": "passed",
+  "device": "cpu",
+  "modes": [
+    {
+      "mode": "paired",
+      "rows": 3,
+      "sample_ids": [
+        "public_fixture.1__row_1",
+        "public_fixture.1__row_2",
+        "public_fixture.1__row_3"
+      ],
+      "scores": [
+        0.020862899720668793,
+        0.020862890407443047,
+        0.02323010191321373
+      ],
+      "finite_unit_embeddings": true,
+      "flat_and_nested_round_trip": true
+    },
+    {
+      "mode": "protein",
+      "rows": 1,
+      "sample_ids": [
+        "public_fixture.1"
+      ],
+      "scores": null,
+      "finite_unit_embeddings": true,
+      "flat_and_nested_round_trip": true
+    },
+    {
+      "mode": "reaction",
+      "rows": 1,
+      "sample_ids": [
+        "reaction__row_1"
+      ],
+      "scores": null,
+      "finite_unit_embeddings": true,
+      "flat_and_nested_round_trip": true
+    }
+  ],
+  "elapsed_seconds": 163.00068661600017,
+  "versions": {
+    "torch": "2.0.1+cu118",
+    "pytorch-lightning": "2.0.9",
+    "torch-geometric": "2.3.1",
+    "rdkit": "2026.9.2",
+    "fair-esm": "2.0.0"
+  },
+  "fixture_sha256": "c35e4a5aa5067ac45fed326701eebdce0861da66d237f9d7f17e8bab21a22228",
+  "scope": "Public example fixture; execution/consistency only, no catalytic validation.",
+  "source_commit": "8bab3be40b76328958f2b8e9dc82cf447447668e",
+  "checkpoint_sha256": "536257d84126342105bd96046d98f68f58de7ceaa063331bb5b240e72c29bc98",
+  "source_hashes": [
+    {
+      "path": "clipzyme\\datasets\\reaction.py",
+      "sha256": "4e5c133082bf303fc7db1c3abe506761b194dee4fe4e7ecd16041b92f58f23cc"
+    },
+    {
+      "path": "clipzyme\\utils\\screening.py",
+      "sha256": "080b35128e3e353df8a29597d3180a5e1948fe9bae88e8beb5f8cb80a773a393"
+    },
+    {
+      "path": "clipzyme\\lightning\\clipzyme.py",
+      "sha256": "0fc982eea631ebbc056e828b3232fcfb1f4b91f66298fab1e57de9d2635eca27"
+    },
+    {
+      "path": "scripts\\checkpoint_smoke.py",
+      "sha256": "be22dbfc80b1c6288ff4a10cf3177d8b23a9803ede56eb9679e54a881500b718"
+    }
+  ],
+  "runtime_image": "sha256:c8927d763fcb343c0b25073b2adbcd0971611b32a571c1980c6e62650f863335",
+  "limits": {
+    "timeout_seconds": 1800,
+    "gpu_access": false,
+    "network": "none",
+    "memory_gib": 7,
+    "cpus": 4
+  }
+}
