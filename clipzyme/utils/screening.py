@@ -1,21 +1,20 @@
-import json, os
-from typing import Union, NamedTuple
+import json
+import os
+from typing import List, NamedTuple, Optional, Tuple, Union
 from pathlib import Path
 import torch
-import pickle
-from p_tqdm import p_map
-from functools import partial
+from torch_geometric.data import Data as pygData
 import pandas as pd
 from clipzyme.utils.wln_processing import get_bond_changes
 from clipzyme.utils.pyg import from_mapped_smiles
 
 
 class ScreeningResults(NamedTuple):
-    predictions: pd.DataFrame
-    protein_hiddens: torch.Tensor
-    reaction_hiddens: torch.Tensor
-    protein_ids: list
-    reaction_ids: list
+    predictions: Optional[pd.DataFrame]
+    protein_hiddens: Optional[torch.Tensor]
+    reaction_hiddens: Optional[torch.Tensor]
+    protein_ids: Optional[List[str]]
+    reaction_ids: Optional[List[str]]
 
 
 def load_hidden(hiddens_dir: Path, file: str) -> Union[torch.Tensor, None]:
@@ -35,9 +34,11 @@ def load_hidden(hiddens_dir: Path, file: str) -> Union[torch.Tensor, None]:
         hidden representation tensor or None if file does not exist
     """
     try:
-        return torch.load(hiddens_dir.joinpath(file))
+        return torch.load(
+            hiddens_dir.joinpath(file), map_location="cpu", weights_only=True
+        )
     except FileNotFoundError:
-        return
+        return None
 
 
 def collect_screening_results(config_path: str) -> ScreeningResults:
@@ -52,50 +53,118 @@ def collect_screening_results(config_path: str) -> ScreeningResults:
     Returns
     -------
     ScreeningResults
-        screening results, including predictions, protein hiddens, reaction hiddens, protein ids, and reaction ids
+        Predictions, embedding tensors, and the IDs aligned with their rows
     """
-    config = json.load(open(config_path, "r"))
+    with open(config_path, "r") as config_file:
+        config = json.load(config_file)
+    if config.get("paired_hyperparams") or config.get("tune_hyperparams"):
+        raise ValueError(
+            "Collect one resolved run at a time for paired or tuned configurations"
+        )
+    if "cartesian_hyperparams" in config:
+        resolved = {}
+        for key, values in config["cartesian_hyperparams"].items():
+            if not isinstance(values, list) or len(values) != 1:
+                raise ValueError(
+                    "Collect one run at a time: cartesian_hyperparams "
+                    "must contain singleton lists"
+                )
+            resolved[key] = values[0]
+        config = resolved
+    for key in ("save_hiddens", "save_predictions"):
+        if not isinstance(config.get(key), bool):
+            raise ValueError(f"{key} must be a resolved boolean")
+    protein_only = config.get("use_as_protein_encoder", False)
+    reaction_only = config.get("use_as_reaction_encoder", False)
+    if not isinstance(protein_only, bool) or not isinstance(reaction_only, bool):
+        raise ValueError("Encoder-only flags must be resolved booleans")
+    if protein_only and reaction_only:
+        raise ValueError("Choose at most one encoder-only mode")
+    if (protein_only or reaction_only) and config["save_predictions"]:
+        raise ValueError("Encoder-only runs do not produce paired predictions")
     inference_dir = config["inference_dir"]
     save_hiddens = config["save_hiddens"]
     save_predictions = config["save_predictions"]
+    if not (save_hiddens or save_predictions):
+        return ScreeningResults(None, None, None, None, None)
     checkpoint_path = Path(config["checkpoint_path"])
     dataset_path = Path(config["dataset_file_path"])
     # get directory where hiddens are saved
-    hiddens_dir = os.path.join(inference_dir, checkpoint_path.stem, dataset_path.stem)
+    hiddens_dir = Path(inference_dir) / checkpoint_path.stem / dataset_path.stem
+    if not hiddens_dir.is_dir():
+        raise FileNotFoundError(
+            f"Screening output directory does not exist: {hiddens_dir}"
+        )
 
     predictions = None
     if save_predictions:
         # get path to predictions (screening scores)
         predictions_path = os.path.join(hiddens_dir, "predictions.csv")
-        predictions = pd.read_csv(predictions_path)
+        predictions = pd.read_csv(
+            predictions_path, dtype={"sample_id": str}, keep_default_na=False
+        )
+        if not {"sample_id", "score"}.issubset(predictions.columns):
+            raise ValueError("predictions.csv must contain sample_id and score columns")
+        if (
+            predictions.sample_id.eq("").any()
+            or predictions.sample_id.duplicated().any()
+        ):
+            raise ValueError("predictions.csv contains empty or duplicate sample IDs")
+        predictions["score"] = pd.to_numeric(predictions["score"], errors="raise")
+        if not torch.isfinite(torch.tensor(predictions.score.to_numpy())).all():
+            raise ValueError("predictions.csv contains non-finite scores")
+        predictions = predictions.sort_values("sample_id").reset_index(drop=True)
 
-    hiddens_dir = Path(hiddens_dir)
-    assert hiddens_dir.is_dir(), f"{hiddens_dir} is not a directory"
-
-    protein_hiddens, reaction_hiddens = None, None
-    protein_ids, reaction_ids = None, None
+    protein_hiddens: Optional[torch.Tensor] = None
+    reaction_hiddens: Optional[torch.Tensor] = None
+    protein_ids: Optional[List[str]] = None
+    reaction_ids: Optional[List[str]] = None
     if save_hiddens:
-        load_hidden_func = partial(load_hidden, path=hiddens_dir)
-        protein_files = list(hiddens_dir.glob("sample_*.protein.pt"))
-        reaction_files = list(hiddens_dir.glob("sample_*.reaction.pt"))
 
-        load_hidden_func = partial(load_hidden, path=hiddens_dir)
-        protein_hiddens = p_map(load_hidden_func, protein_files)
-        reaction_hiddens = p_map(load_hidden_func, reaction_files)
+        def collect_modality(modality: str) -> Tuple[List[str], Optional[torch.Tensor]]:
+            suffix = f".{modality}.pt"
+            files = sorted(
+                hiddens_dir.glob(f"sample_*{suffix}"),
+                key=lambda file: file.name[len("sample_") : -len(suffix)],
+            )
+            ids: List[str] = []
+            hiddens: List[torch.Tensor] = []
+            for file in files:
+                sample_id = file.name[len("sample_") : -len(suffix)]
+                try:
+                    hidden = load_hidden(hiddens_dir, file.name)
+                    if not sample_id or not isinstance(hidden, torch.Tensor):
+                        raise ValueError("expected a sample ID and tensor")
+                    if (
+                        hidden.ndim != 1
+                        or hidden.numel() == 0
+                        or not torch.isfinite(hidden).all()
+                    ):
+                        raise ValueError("expected a nonempty finite embedding vector")
+                    if hiddens and (
+                        hidden.shape != hiddens[0].shape
+                        or hidden.dtype != hiddens[0].dtype
+                    ):
+                        raise ValueError("embedding shapes or dtypes differ")
+                except Exception as e:
+                    raise ValueError(f"Invalid screening embedding: {file}: {e}") from e
+                ids.append(sample_id)
+                hiddens.append(hidden)
+            return ids, torch.stack(hiddens) if hiddens else None
 
-        protein_ids = [f.stem.split("_")[-1] for f in protein_files]
-        reaction_ids = [f.stem.split("_")[-1] for f in reaction_files]
-
-        protein_ids = [u for u, h in zip(protein_ids, protein_hiddens) if h is not None]
-        reaction_ids = [
-            u for u, h in zip(reaction_ids, reaction_hiddens) if h is not None
-        ]
-
-        protein_hiddens = [h for h in protein_hiddens if h is not None]
-        reaction_hiddens = [h for h in reaction_hiddens if h is not None]
-
-        protein_hiddens = torch.stack(protein_hiddens)
-        reaction_hiddens = torch.stack(reaction_hiddens)
+        protein_ids, protein_hiddens = collect_modality("protein")
+        reaction_ids, reaction_hiddens = collect_modality("reaction")
+        if (protein_only and reaction_ids) or (reaction_only and protein_ids):
+            raise ValueError(
+                "Embedding files contradict the configured encoder-only mode"
+            )
+        if not (protein_only or reaction_only) and protein_ids != reaction_ids:
+            raise ValueError("Protein and reaction embedding sample IDs do not match")
+        if protein_hiddens is not None and reaction_hiddens is not None:
+            if protein_hiddens.shape != reaction_hiddens.shape:
+                raise ValueError("Protein and reaction embedding shapes do not match")
+        if predictions is not None and predictions.sample_id.tolist() != protein_ids:
+            raise ValueError("Prediction and embedding sample IDs do not match")
 
     # collect
     output = ScreeningResults(
@@ -111,7 +180,7 @@ def collect_screening_results(config_path: str) -> ScreeningResults:
 
 def process_mapped_reaction(
     reaction: str, bond_changes=None, use_one_hot_mol_features: bool = False
-):
+) -> Tuple[pygData, pygData]:
     """
     Process a mapped reaction string into a PyG data object
 
@@ -129,15 +198,15 @@ def process_mapped_reaction(
     tuple of PyG data objects
         reactants and products as PyG data objects
     """
-    reactants, products = reaction.split(">>")
+    reactant_smiles, product_smiles = reaction.split(">>")
 
     reactants, atom_map2new_index = from_mapped_smiles(
-        reactants,
+        reactant_smiles,
         encode_no_edge=True,
         use_one_hot_encoding=use_one_hot_mol_features,
     )
     products, _ = from_mapped_smiles(
-        products,
+        product_smiles,
         encode_no_edge=True,
         use_one_hot_encoding=use_one_hot_mol_features,
     )
