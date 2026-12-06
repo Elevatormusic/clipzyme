@@ -8,6 +8,7 @@ import torch
 from rich import print
 import pytorch_lightning as pl
 import argparse
+import csv
 from clipzyme.models.protmol import EnzymeReactionCLIP
 from clipzyme.utils.screening import process_mapped_reaction
 from clipzyme.utils.protein_utils import create_protein_graph
@@ -68,17 +69,17 @@ def download_model(checkpoint_path) -> str:
 
 
 class CLIPZymeOutput(NamedTuple):
-    scores: torch.Tensor
-    protein_hiddens: torch.Tensor
-    reaction_hiddens: torch.Tensor
+    scores: Optional[torch.Tensor]
+    protein_hiddens: Optional[torch.Tensor]
+    reaction_hiddens: Optional[torch.Tensor]
     sample_ids: List[str]
 
 
 class CLIPZyme(pl.LightningModule):
     def __init__(
         self,
-        args: argparse.Namespace = None,
-        checkpoint_path: str = None,
+        args: Optional[argparse.Namespace] = None,
+        checkpoint_path: Optional[str] = None,
         device: Optional[str] = None,
     ) -> None:
         """
@@ -108,7 +109,8 @@ class CLIPZyme(pl.LightningModule):
                 checkpoint_path = download_model(checkpoint_path)
             except Exception as e:
                 raise FileNotFoundError(
-                    f"Model checkpoint not found at {checkpoint_path} and failed to download model. {e}"
+                    f"Model checkpoint not found at {checkpoint_path} "
+                    f"and failed to download model. {e}"
                 )
 
         # Load model
@@ -119,10 +121,9 @@ class CLIPZyme(pl.LightningModule):
 
         # Set device
         if device is not None:
-            self.device = device
-            self.model = self.model.to(self.device)
+            self.to(device)
 
-    def prepare_directories(self, args: argparse.Namespace) -> None:
+    def prepare_directories(self, args: Optional[argparse.Namespace]) -> None:
         """
         Prepare directories for saving hiddens and predictions.
 
@@ -133,6 +134,8 @@ class CLIPZyme(pl.LightningModule):
         """
         self.save_hiddens = getattr(args, "save_hiddens", False)
         self.save_predictions = getattr(args, "save_predictions", False)
+        if args is None:
+            return
         if self.save_hiddens or self.save_predictions:
             checkpoint_path = Path(args.checkpoint_path)
             dataset_path = Path(args.dataset_file_path)
@@ -143,13 +146,12 @@ class CLIPZyme(pl.LightningModule):
             self.hiddens_dir = Path(hiddens_dir)
 
         if self.save_predictions:
-            self.predictions_dir = os.path.join(hiddens_dir, "predictions")
+            self.predictions_dir = self.hiddens_dir / "predictions"
             os.makedirs(self.predictions_dir, exist_ok=True)
-            self.predictions_dir = Path(self.predictions_dir)
             self.predictions_path = os.path.join(self.hiddens_dir, "predictions.csv")
 
     def load_model(
-        self, path: str, screen_args: argparse.Namespace
+        self, path: str, screen_args: Optional[argparse.Namespace]
     ) -> EnzymeReactionCLIP:
         """
         Load model from path.
@@ -208,7 +210,7 @@ class CLIPZyme(pl.LightningModule):
 
         model_output = self.model(batch)
 
-        predictions_dict = {}
+        predictions_dict: dict = {}
         predictions_dict = self.store_in_predictions(predictions_dict, batch)
         predictions_dict = self.store_in_predictions(predictions_dict, model_output)
 
@@ -234,7 +236,7 @@ class CLIPZyme(pl.LightningModule):
 
         return output
 
-    def test_step(self, batch, batch_idx) -> CLIPZymeOutput:
+    def test_step(self, batch, batch_idx) -> None:
         """
         Test step for the model.
 
@@ -245,10 +247,6 @@ class CLIPZyme(pl.LightningModule):
         batch_idx : int
             Batch index.
 
-        Returns
-        -------
-        ClipZymeOutput
-            Output of the model.
         """
         output = self.forward(batch, batch_idx)
         if self.save_hiddens or self.save_predictions:
@@ -285,6 +283,8 @@ class CLIPZyme(pl.LightningModule):
                     torch.save(reaction_hidden, predictions_filename)
 
         if self.save_predictions:
+            if outputs.scores is None:
+                raise ValueError("Saving predictions requires paired scores")
             scores = outputs.scores.cpu()
             for idx, score in enumerate(scores):
                 predictions_filename = self.predictions_dir.joinpath(
@@ -294,9 +294,9 @@ class CLIPZyme(pl.LightningModule):
 
     def extract_protein_features(
         self,
-        batch: dict = None,
-        cif_path: Union[str, List[str]] = None,
-        esm_dir: str = None,
+        batch: Optional[dict] = None,
+        cif_path: Optional[Union[str, List[str]]] = None,
+        esm_dir: Optional[str] = None,
     ) -> torch.Tensor:
         """
         Extract protein features from model.
@@ -316,9 +316,7 @@ class CLIPZyme(pl.LightningModule):
             Protein features.
         """
         if cif_path is not None:
-            assert (
-                esm_dir is not None
-            ), "If manually extracting protein embedding, then `esm_dir` must be provided"
+            assert esm_dir is not None, "Manual protein extraction requires `esm_dir`"
             if isinstance(cif_path, str):
                 cif_path = [cif_path]
             protein_graphs = [
@@ -336,7 +334,9 @@ class CLIPZyme(pl.LightningModule):
         return protein_features
 
     def extract_reaction_features(
-        self, batch: dict = None, reaction: Union[str, List[str]] = None
+        self,
+        batch: Optional[dict] = None,
+        reaction: Optional[Union[str, List[str]]] = None,
     ) -> torch.Tensor:
         """
         Extract reaction features from model.
@@ -396,18 +396,24 @@ class CLIPZyme(pl.LightningModule):
                 preds[key] = val
         return preds
 
-    def clean_up(self):
+    def clean_up(self) -> None:
         """
         Clean up directories after inference.
         """
         if self.save_predictions:
             print("Collecting predictions files")
 
-            with open(self.predictions_path, "w") as f:
-                f.write("sample_id,score\n")
-                for score_file in self.predictions_dir.iterdir():
-                    score = torch.load(score_file)
-                    f.write(f"{score_file.stem.split('.')[0]},{score}\n")
+            with open(self.predictions_path, "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["sample_id", "score"])
+                for score_file in sorted(
+                    self.predictions_dir.glob("sample_*.score.pt")
+                ):
+                    score = torch.load(
+                        score_file, map_location="cpu", weights_only=True
+                    )
+                    sample_id = score_file.name[len("sample_") : -len(".score.pt")]
+                    writer.writerow([sample_id, score])
 
             shutil.rmtree(self.predictions_dir)
         print("Done")

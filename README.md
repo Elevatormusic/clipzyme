@@ -103,7 +103,9 @@ enzyme_scores = screen_hiddens @ reaction_embedding.T # (261907, 1)
 
 ## Using your own screening set
 
-Prepare your data as a CSV in the following format, and save it as `files/new_data.csv`. For the cases where we wish only to obtain the hidden representations of the sequences, the `reaction` column can be left empty (and vice versa).
+Prepare your data as a CSV in the following format, and save it as `files/new_data.csv`. Keep all four headers. For protein embeddings only, set `use_as_protein_encoder=True`; `reaction` can then be empty. For reaction embeddings only, set `use_as_reaction_encoder=True`; `sequence`, `protein_id`, and `cif` can then be empty, and ESM weights are not loaded. Set both flags to false for paired scores. The two encoder-only flags cannot both be true. Required fields and unsupported rows raise an error instead of being omitted.
+
+Unique protein IDs remain the sample IDs. Repeated protein IDs receive distinct, deterministic sample IDs with a `__row_` suffix, so different reactions cannot overwrite each other's outputs. Rows without a protein ID in reaction-only mode receive generated IDs. IDs can contain underscores and dots; path separators are not allowed. The returned item keeps the original `protein_id` separately. One protein ID must refer to the same sequence and structure within a CSV.
 
 | reaction                                                                                                                                         | sequence                                                                                                                                                                               | protein_id | cif      |
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | -------- |
@@ -125,6 +127,8 @@ reaction_dataset = DataLoader(
     dataset_file_path = "files/new_data.csv",
     esm_dir = "/path/to/esm2_dir",
     protein_cache_dir = "/path/to/protein_cache", # optional, where to cache processed protein graphs
+    # use_as_protein_encoder=True,  # set for the sequences-only loop below
+    # use_as_reaction_encoder=True, # set for the reactions-only loop below
   ),
   batch_size=1,
   collate_fn=ignore_None_collate,
@@ -163,18 +167,23 @@ for batch in reaction_dataset:
 
 ```JSON
 {
+  "script": "screen",
+  "cartesian_hyperparams": {
   "dataset_file_path": ["files/new_data.csv"],
+  "checkpoint_path": ["files/clipzyme_model.ckpt"],
   "inference_dir": ["/where/to/save/embeddings_and_scores"],
-  "save_hiddens": [true], # whether to save the hidden representations
-  "save_predictions": [true], # whether to save the reaction-enzyme pair scores
-  "use_as_protein_encoder": [true], # whether to use the model as a protein encoder only
-  "use_as_reaction_encoder": [true], # whether to use the model as a reaction encoder only
-  "esm_dir": ["/data/esm/checkpoints"], path to ESM-2 checkpoints
-  "gpus": [8], # number of gpus to use,
-  "protein_cache_dir": ["/path/to/protein_cache"], # where to save the protein cache [optional]
-  ...
+  "save_hiddens": [true],
+  "save_predictions": [true],
+  "use_as_protein_encoder": [false],
+  "use_as_reaction_encoder": [false],
+  "esm_dir": ["/data/esm/checkpoints"],
+  "gpus": [1],
+  "protein_cache_dir": ["/path/to/protein_cache"]
+  }
 }
 ```
+
+For either encoder-only mode, enable its flag and set `save_predictions` to `[false]`; paired scores require both modalities. Recreate the interactive dataset with the matching flag before using an encoder-only loop. Protein cache entries are keyed by sequence, structure contents, and the ESM file's path, size and modification time. Existing ID-only cache files are left in place and are not reused.
 
 If you want to use specific GPUs, you can specify them in the `available_gpus` field. For example, to use GPUs 0, 1, and 2, set `available_gpus` to `["0,1,2"]`.
 
@@ -191,9 +200,16 @@ python scripts/dispatcher.py -c configs/screening.json -l ./logs/
 ```python
 from clipzyme import collect_screening_results
 
-screen_hiddens, screen_unis, enzyme_scores = collect_screening_results("configs/screening.json")
+results = collect_screening_results("configs/screening.json")
+screen_hiddens = results.protein_hiddens
+screen_unis = results.protein_ids
+enzyme_scores = results.predictions
+reaction_hiddens = results.reaction_hiddens
+reaction_ids = results.reaction_ids
 
 ```
+
+The collector accepts a resolved scalar configuration or a dispatcher configuration with exactly one value for every `cartesian_hyperparams` entry. Collect each run separately for a sweep. Embedding rows and IDs use the same sorted sample-ID order. Missing modalities or an empty output directory return `None` for their tensors and empty ID lists when `save_hiddens` is true; disabled outputs return `None`. Corrupt tensors, inconsistent dimensions, missing paired artifacts, and mismatched prediction IDs raise an error. Predictions must use full sample IDs; old output files with truncated IDs must be regenerated.
 
 
 ---------------------

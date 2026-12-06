@@ -1,9 +1,10 @@
 import os
 import argparse
-from typing import List, Union
+from typing import Dict, List, Optional, Tuple, Union
 from rich import print
 from tqdm import tqdm
-import copy
+import hashlib
+from collections import Counter
 import pandas as pd
 import Bio
 import Bio.PDB
@@ -28,12 +29,15 @@ protein_letters_3to1.update({k.upper(): v for k, v in protein_letters_3to1.items
 
 @register_object("reactions_dataset", "dataset")
 class ReactionDataset(data.Dataset):
+    use_as_protein_encoder: bool
+    use_as_reaction_encoder: bool
+
     def __init__(
         self,
-        args: argparse.Namespace = None,
-        dataset_file_path: str = None,
-        esm_dir: str = None,
-        protein_cache_dir: str = None,
+        args: Optional[argparse.Namespace] = None,
+        dataset_file_path: Optional[str] = None,
+        esm_dir: Optional[str] = None,
+        protein_cache_dir: Optional[str] = None,
         use_as_protein_encoder: bool = False,
         use_as_reaction_encoder: bool = False,
     ) -> None:
@@ -51,14 +55,14 @@ class ReactionDataset(data.Dataset):
         protein_cache_dir: str
             Directory to save/load protein graphs
         use_as_protein_encoder: bool
-            Use dataset as protein encoder and do not consider reactions in data filtering
+            Use the protein encoder without reaction filtering
         use_as_reaction_encoder: bool
-            Use dataset as reaction encoder and do not consider proteins in data filtering
+            Use the reaction encoder without protein filtering
 
         Raises
         ------
         ValueError
-            If CSV file does not have headers ['reaction', 'sequence', 'protein_id', 'cif']
+            If a required CSV header or an enabled modality's input is missing
         """
         super(ReactionDataset, self).__init__()
 
@@ -75,32 +79,41 @@ class ReactionDataset(data.Dataset):
             self.use_as_protein_encoder = args.use_as_protein_encoder
             self.use_as_reaction_encoder = args.use_as_reaction_encoder
 
-        # check if csv file has correct headers
-        with open(csv_path, "r") as f:
-            headers = f.readline().strip().split(",")
-            if (
-                "reaction" not in headers
-                or "protein_id" not in headers
-                or "sequence" not in headers
-                or "cif" not in headers
-            ):
-                raise ValueError(
-                    "CSV file must have headers 'reaction', 'sequence', 'protein_id', and 'cif'"
-                )
-
-        print("Loading ESM model")
-        esm_path = os.path.join(esm_dir, "esm2_t33_650M_UR50D.pt")
-        model, alphabet = pretrained.load_model_and_alphabet(esm_path)
-        self.esm_model = model
-        self.alphabet = alphabet
-        self.batch_converter = alphabet.get_batch_converter()
+        if any(
+            not isinstance(flag, bool)
+            for flag in (self.use_as_protein_encoder, self.use_as_reaction_encoder)
+        ):
+            raise ValueError("Encoder-only flags must be booleans")
+        if self.use_as_protein_encoder and self.use_as_reaction_encoder:
+            raise ValueError("Choose at most one encoder-only mode")
 
         print("Preparing dataset")
-        csv_dataset = pd.read_csv(csv_path)
-        csv_dataset = csv_dataset.fillna("")
+        csv_dataset = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+        if not {"reaction", "sequence", "protein_id", "cif"}.issubset(
+            csv_dataset.columns
+        ):
+            raise ValueError(
+                "CSV file must have headers 'reaction', 'sequence', "
+                "'protein_id', and 'cif'"
+            )
         self.dataset = self.create_dataset(csv_dataset)
 
         self.protein_cache_dir = protein_cache_dir
+        if self.dataset and not self.use_as_reaction_encoder:
+            if esm_dir is None:
+                raise ValueError("esm_dir is required for protein inputs")
+            print("Loading ESM model")
+            esm_path = os.path.join(esm_dir, "esm2_t33_650M_UR50D.pt")
+            self.esm_model, self.alphabet = pretrained.load_model_and_alphabet(esm_path)
+            self.batch_converter = self.alphabet.get_batch_converter()
+            if protein_cache_dir:
+                esm_stat = os.stat(esm_path)
+                self.esm_cache_identity = (
+                    os.path.realpath(esm_path),
+                    esm_stat.st_size,
+                    esm_stat.st_mtime_ns,
+                )
+                os.makedirs(protein_cache_dir, exist_ok=True)
 
         print(self.SUMMARY_STATEMENT)
 
@@ -121,15 +134,50 @@ class ReactionDataset(data.Dataset):
 
         dataset = []
 
+        protein_inputs: Dict[str, Tuple[str, str]] = {}
         for rowid, row in tqdm(
             csv_dataset.iterrows(),
             desc="Building dataset",
             total=len(csv_dataset),
             ncols=100,
         ):
-            reactants, products = row["reaction"].split(">>")
-            reactants = reactants.split(".")
-            products = products.split(".")
+            reactants, products, bond_changes = [], [], []
+            if not self.use_as_protein_encoder:
+                sides = row["reaction"].split(">>")
+                if len(sides) != 2 or not all(side.strip() for side in sides):
+                    raise ValueError(
+                        f"CSV row {rowid + 2}: expected reactants>>products"
+                    )
+                reactants, products = [side.split(".") for side in sides]
+                try:
+                    bond_changes = get_bond_changes(row["reaction"])
+                except Exception as e:
+                    raise ValueError(
+                        f"CSV row {rowid + 2}: invalid mapped reaction"
+                    ) from e
+            if not self.use_as_reaction_encoder:
+                if not all(
+                    row[key].strip() for key in ("protein_id", "sequence", "cif")
+                ):
+                    raise ValueError(
+                        f"CSV row {rowid + 2}: protein_id, sequence "
+                        "and cif are required"
+                    )
+                if not os.path.isfile(row["cif"]):
+                    raise ValueError(
+                        f"CSV row {rowid + 2}: cif file does not exist: {row['cif']}"
+                    )
+                identity = (row["sequence"], os.path.abspath(row["cif"]))
+                previous = protein_inputs.setdefault(row["protein_id"], identity)
+                if previous != identity:
+                    raise ValueError(
+                        f"CSV row {rowid + 2}: conflicting protein inputs "
+                        f"for {row['protein_id']}"
+                    )
+            if any(char in row["protein_id"] for char in ("/", "\\", "\x00")):
+                raise ValueError(
+                    f"CSV row {rowid + 2}: protein_id must be a filename component"
+                )
             sample = {
                 "protein_id": row["protein_id"],
                 "sequence": row["sequence"],
@@ -138,19 +186,29 @@ class ReactionDataset(data.Dataset):
                 "products": products,
                 "cif_path": row["cif"],
                 "sample_id": row["protein_id"],
+                "bond_changes": bond_changes,
             }
-            # get bond changes
-            try:
-                sample["bond_changes"] = get_bond_changes(sample["reaction"])
-            except Exception as e:
-                sample["bond_changes"] = []
 
             if self.skip_sample(sample):
-                continue
+                raise ValueError(
+                    f"CSV row {rowid + 2}: screening requires sequence length <=650 "
+                    "and a mapped reaction with bond changes for each enabled modality"
+                )
 
             # add reaction sample to dataset
             dataset.append(sample)
 
+        # Keep legacy IDs where unique. Reserve them before generating row IDs,
+        # so a user-supplied ID cannot collide with a generated one.
+        counts = Counter(sample["protein_id"] for sample in dataset)
+        used_ids = {key for key, count in counts.items() if key and count == 1}
+        for index, sample in enumerate(dataset):
+            if not sample["protein_id"] or counts[sample["protein_id"]] > 1:
+                sample_id = f"{sample['protein_id'] or 'reaction'}__row_{index + 1}"
+                while sample_id in used_ids:
+                    sample_id += "_"
+                sample["sample_id"] = sample_id
+                used_ids.add(sample_id)
         return dataset
 
     def skip_sample(self, sample: dict) -> bool:
@@ -283,9 +341,10 @@ class ReactionDataset(data.Dataset):
             coors = data["receptor"].pos
             feats = data["receptor"].x
             edge_index = data["receptor", "contact", "receptor"].edge_index
-            assert (
-                coors.shape[0] == feats.shape[0]
-            ), f"Number of nodes do not match between coors ({coors.shape[0]}) and feats ({feats.shape[0]})"
+            assert coors.shape[0] == feats.shape[0], (
+                f"Number of nodes do not match between coors ({coors.shape[0]}) "
+                f"and feats ({feats.shape[0]})"
+            )
 
             assert (
                 max(edge_index[0]) < coors.shape[0]
@@ -296,42 +355,53 @@ class ReactionDataset(data.Dataset):
 
         except Exception as e:
             print(
-                f"Could not create protein graph for:  {sample['protein_id']} because of the exception {e}"
+                f"Could not create protein graph for: {sample['protein_id']} "
+                f"because of the exception {e}"
             )
             return None
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.dataset)
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> dict:
         sample = self.dataset[index]
         sample_id = sample["sample_id"]
         try:
-            reactants, products = process_mapped_reaction(
-                sample["reaction"],
-                sample["bond_changes"],
-            )
             protein_id = sample["protein_id"]
 
             item = {
-                "reactants": reactants,
-                "products": products,
                 "protein_id": protein_id,
                 "sample_id": sample_id,
                 "cif_path": sample["cif_path"],
                 "sequence": sample["sequence"],
             }
+            if not self.use_as_protein_encoder:
+                item["reactants"], item["products"] = process_mapped_reaction(
+                    sample["reaction"], sample["bond_changes"]
+                )
+            if self.use_as_reaction_encoder:
+                return item
 
             if self.protein_cache_dir:
+                # Cache the actual protein input, not its display ID. Old ID-only
+                # caches can contain graphs from another sequence or structure.
+                digest = hashlib.sha256()
+                digest.update(repr(self.esm_cache_identity).encode())
+                sequence_bytes = sample["sequence"].encode()
+                digest.update(len(sequence_bytes).to_bytes(8, "big"))
+                digest.update(sequence_bytes)
+                with open(sample["cif_path"], "rb") as structure:
+                    for chunk in iter(lambda: structure.read(1024 * 1024), b""):
+                        digest.update(chunk)
                 graph_path_cache = os.path.join(
-                    self.protein_cache_dir, f"{protein_id}.pt"
+                    self.protein_cache_dir, f"protein_{digest.hexdigest()}.pt"
                 )
                 try:
                     data = torch.load(graph_path_cache)
                     if data is None:
                         data = self.create_protein_graph(item)
                         torch.save(data, graph_path_cache)
-                except:
+                except Exception:
                     data = self.create_protein_graph(item)
                     if data is None:
                         raise ValueError(
@@ -341,15 +411,17 @@ class ReactionDataset(data.Dataset):
             else:
                 data = self.create_protein_graph(item)
 
+            if data is None:
+                raise ValueError(f"Could not create protein graph for: {protein_id}")
             item["graph"] = data
 
             return item
 
         except Exception as e:
-            print(f"Could not load sample {sample_id} because of an exception {e}")
+            raise RuntimeError(f"Could not load sample {sample_id}: {e}") from e
 
     @property
-    def SUMMARY_STATEMENT(self) -> None:
+    def SUMMARY_STATEMENT(self) -> str:
         reactions = [d["reaction"] for d in self.dataset]
         proteins = [d["sequence"] for d in self.dataset]
 

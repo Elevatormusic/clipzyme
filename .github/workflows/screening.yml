@@ -1,0 +1,25 @@
+name: Screening checks
+on:
+  pull_request:
+  push:
+    branches: [clipzyme]
+permissions:
+  contents: read
+jobs:
+  screening:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build the pinned dependency environment
+        run: docker build -t clipzyme-checks .ci
+      - name: Check screening without network or model downloads
+        run: >-
+          docker run --rm --network none --memory 3g --memory-swap 3g --cpus 4
+          --read-only --cap-drop ALL --security-opt no-new-privileges
+          --tmpfs /tmp:rw,exec,nosuid,size=1073741824,mode=1777
+          --env PYTHONPATH=/src --env CUDA_VISIBLE_DEVICES=
+          --mount type=bind,source="$GITHUB_WORKSPACE",target=/src,readonly
+          clipzyme-checks timeout --signal=TERM --kill-after=15s 240 sh .ci/check.sh
