@@ -123,7 +123,10 @@ def collect_screening_results(config_path: str) -> ScreeningResults:
 
         def collect_modality(modality: str) -> Tuple[List[str], Optional[torch.Tensor]]:
             suffix = f".{modality}.pt"
-            files = sorted(hiddens_dir.glob(f"sample_*{suffix}"))
+            files = sorted(
+                hiddens_dir.glob(f"sample_*{suffix}"),
+                key=lambda file: file.name[len("sample_") : -len(suffix)],
+            )
             ids: List[str] = []
             hiddens: List[torch.Tensor] = []
             for file in files:

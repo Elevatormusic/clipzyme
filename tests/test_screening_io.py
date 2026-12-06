@@ -207,6 +207,22 @@ def test_collect_empty_and_encoder_only_results(results):
     assert single.reaction_hiddens is None and single.reaction_ids == []
 
 
+@pytest.mark.parametrize("suffix", ["p", "q", "s"])
+def test_collect_orders_prefix_ids_by_id_not_modality_filename(results, suffix):
+    ids = ["enzyme", f"enzyme.{suffix}"]
+    for index, sample_id in enumerate(ids):
+        results.save(sample_id, [index, index + 1])
+    pd.DataFrame({"sample_id": ids, "score": [0.1, 0.2]}).to_csv(
+        results.output / "predictions.csv", index=False
+    )
+    collected = results.collect(save_predictions=True)
+    assert collected.protein_ids == collected.reaction_ids == ids
+    assert collected.predictions.sample_id.tolist() == ids
+    expected = torch.tensor([[0.0, 1.0], [1.0, 2.0]])
+    assert torch.equal(collected.protein_hiddens, expected)
+    assert torch.equal(collected.reaction_hiddens, expected)
+
+
 def test_collect_rejects_multiple_runs(results, tmp_path):
     path = tmp_path / "multirun.json"
     path.write_text(json.dumps({"cartesian_hyperparams": {"batch_size": [1, 2]}}))
